@@ -1,0 +1,91 @@
+# Runs the tests of build/ on every change to it.
+#
+# - test_check.php and test_record.php run on the newest snapshot in index.json.
+# - test_scrub.php runs on a moodle copy patched with the playground scripts, and on the install.sq3 of that playground
+#   release.
+# - No job has a secret or write access.
+
+name: Test the snapshot build
+
+on:
+  push:
+    paths:
+      - 'build/**'
+      - '.github/workflows/test.yml'
+  pull_request:
+    paths:
+      - 'build/**'
+      - '.github/workflows/test.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  # Xdebug prints the value of every function argument in a warning.
+  XDEBUG_MODE: 'off'
+  MOODLE_TAG: v4.5.16
+  PLAYGROUND_REPO: https://github.com/ucl-isd/moodle-playground.git
+  PLAYGROUND_TAG: ucl-v1
+
+jobs:
+  check-and-record:
+    name: test_check.php and test_record.php
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: shivammathur/setup-php@v2
+        with:
+          php-version: '8.3'
+          extensions: pdo_sqlite, zip
+          coverage: none
+      - name: Run the tests on the newest snapshot
+        run: |
+          record="$(php -r '
+              $index = json_decode((string)file_get_contents("index.json"), true);
+              echo end($index["snapshots"])["record"];
+          ')"
+          version_dir="$(dirname "$record")"
+          php build/tests/test_check.php --input="$version_dir" --php="$(command -v php)"
+          php build/tests/test_record.php --input="$version_dir" --php="$(command -v php)"
+
+  scrub:
+    name: test_scrub.php
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: shivammathur/setup-php@v2
+        with:
+          php-version: '8.3'
+          extensions: pdo_sqlite, sqlite3, zip, openssl, intl, mbstring, xml, gd
+          coverage: none
+          ini-values: memory_limit=1G, max_input_vars=5000
+      - name: Copy moodle and patch it with the playground scripts
+        run: |
+          git -c advice.detachedHead=false clone --quiet --depth 1 --branch "$MOODLE_TAG" \
+              https://github.com/moodle/moodle.git "$RUNNER_TEMP/moodle"
+          git init --quiet "$RUNNER_TEMP/playground"
+          git -C "$RUNNER_TEMP/playground" fetch --quiet --depth 1 "$PLAYGROUND_REPO" "refs/tags/$PLAYGROUND_TAG"
+          git -C "$RUNNER_TEMP/playground" -c advice.detachedHead=false checkout --quiet FETCH_HEAD
+          "$RUNNER_TEMP/playground/scripts/patch-moodle-source.sh" "$RUNNER_TEMP/moodle" MOODLE_405_STABLE
+      - name: Take install.sq3 from the playground release
+        run: |
+          curl --silent --show-error --fail --location \
+              "https://github.com/ucl-isd/moodle-playground/releases/download/$PLAYGROUND_TAG/site.tar.gz" \
+              | tar -xz -C "$RUNNER_TEMP" ./assets/moodle/MOODLE_405_STABLE/snapshot/install.sq3
+      - name: Run the test
+        run: |
+          php build/tests/test_scrub.php \
+              --moodle="$RUNNER_TEMP/moodle" \
+              --input="$RUNNER_TEMP/assets/moodle/MOODLE_405_STABLE/snapshot/install.sq3" \
+              --php="$(command -v php)"
