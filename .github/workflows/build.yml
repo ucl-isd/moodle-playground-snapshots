@@ -1,0 +1,246 @@
+# Builds a snapshot on a GitHub runner and publishes it to main.
+#
+# - Start it by hand from main. Anyone with write access to the repo can run it.
+# - The publish environment keeps the deploy key secret, and lets the job run only from main.
+# - The job builds with build/build-snapshot.sh, the same script as a local build.
+# - It publishes only when every check passes. Nothing from a failed build leaves the runner.
+# - Only demo profiles are offered. A profile built from a real database must not run on a public runner.
+
+name: Build and publish a snapshot
+
+on:
+  workflow_dispatch:
+    inputs:
+      profile:
+        description: Profile in build/profiles/
+        type: choice
+        options:
+          - coursework-demo
+      playground-tag:
+        description: ucl-isd/moodle-playground release tag, such as ucl-v1. Empty means the newest ucl-v release
+        type: string
+        required: false
+        default: ''
+      publish:
+        description: Publish the snapshot to main when every check passes
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: snapshot-build
+  cancel-in-progress: false
+
+jobs:
+  build-and-publish:
+    name: Build and publish
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    environment: publish
+    permissions:
+      contents: write
+    defaults:
+      run:
+        shell: bash
+    env:
+      PROFILE: ${{ inputs.profile }}
+      PLAYGROUND_TAG: ${{ inputs.playground-tag }}
+      PUBLISH: ${{ inputs.publish }}
+      # Xdebug prints the value of every function argument in a warning.
+      XDEBUG_MODE: 'off'
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: main
+          persist-credentials: false
+
+      - uses: shivammathur/setup-php@v2
+        with:
+          php-version: '8.3'
+          extensions: pdo_sqlite, sqlite3, zip, openssl, intl, mbstring, xml, gd
+          tools: composer
+          coverage: none
+          ini-values: memory_limit=1G, display_errors=Off
+
+      # Ubuntu 24.04 can stop unshare -rn. The build needs it to run the scrub without network access.
+      - name: Allow commands without network access
+        run: |
+          if ! unshare -rn true; then
+              sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+              unshare -rn true
+          fi
+
+      # The coursework demo tool repo is internal. Use the deploy key once to copy it here, then delete the key.
+      # git reads the tool repo from the copy. The build step does not see the key.
+      - name: Copy the coursework demo tool
+        if: env.PROFILE == 'coursework-demo'
+        env:
+          DEPLOY_KEY: ${{ secrets.DEMO_TOOL_DEPLOY_KEY }}
+        run: |
+          key="$RUNNER_TEMP/demo-tool-key"
+          (umask 077 && printf '%s\n' "$DEPLOY_KEY" > "$key")
+          GIT_SSH_COMMAND="ssh -i $key -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new" \
+              git clone --quiet --mirror git@github.com:ucl-isd/moodle-tool_courseworkdemo.git "$RUNNER_TEMP/courseworkdemo.git"
+          rm -f "$key"
+          git config --global url."$RUNNER_TEMP/courseworkdemo.git".insteadOf \
+              https://github.com/ucl-isd/moodle-tool_courseworkdemo.git
+
+      # An empty tag means the newest ucl-v release of the playground.
+      - name: Choose the playground tag
+        run: |
+          if [[ -z "$PLAYGROUND_TAG" ]]; then
+              PLAYGROUND_TAG="$(git ls-remote --tags --refs https://github.com/ucl-isd/moodle-playground.git 'ucl-v*' \
+                  | sed 's#.*refs/tags/##' | sort -V | tail -n 1)"
+              echo "PLAYGROUND_TAG=$PLAYGROUND_TAG" >> "$GITHUB_ENV"
+          fi
+          echo "Playground tag: $PLAYGROUND_TAG" | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Build the snapshot
+        id: build
+        run: |
+          df -h /
+          status=0
+          build/build-snapshot.sh "$PROFILE" "$PLAYGROUND_TAG" "$GITHUB_WORKSPACE" 2>&1 \
+              | tee "$RUNNER_TEMP/build.log" || status=$?
+          df -h /
+          # A version already published stops the build at its start check. Nothing is left to do.
+          if [[ "$status" -eq 1 ]] && tail -n 1 "$RUNNER_TEMP/build.log" | grep -qE 'already exists|index.json already has'; then
+              echo "published=already" >> "$GITHUB_OUTPUT"
+              echo "This version is already published. Nothing was built." >> "$GITHUB_STEP_SUMMARY"
+              exit 0
+          fi
+          exit "$status"
+
+      # Load the new snapshot in the live playground before publishing. This runner serves its files.
+      - uses: actions/setup-node@v4
+        if: steps.build.outputs.published != 'already'
+        with:
+          node-version: '22'
+
+      - name: Test the snapshot in the playground
+        if: steps.build.outputs.published != 'already'
+        run: |
+          record="$(php -r '
+              $index = json_decode((string)file_get_contents("index.json"), true);
+              echo end($index["snapshots"])["record"];
+          ')"
+          version_path="$(dirname "$record")"
+          npm install --prefix "$RUNNER_TEMP/playwright" --no-save --silent playwright@1.61.1
+          "$RUNNER_TEMP/playwright/node_modules/.bin/playwright" install --with-deps chromium > /dev/null
+          ln -s "$RUNNER_TEMP/playwright/node_modules" build/node_modules
+          cat > "$RUNNER_TEMP/serve.py" << 'EOF'
+          import functools, http.server, sys
+          class Handler(http.server.SimpleHTTPRequestHandler):
+              def end_headers(self):
+                  self.send_header('Access-Control-Allow-Origin', '*')
+                  self.send_header('Access-Control-Allow-Private-Network', 'true')
+                  self.send_header('Access-Control-Allow-Headers', '*')
+                  super().end_headers()
+              def do_OPTIONS(self):
+                  self.send_response(204)
+                  self.end_headers()
+          handler = functools.partial(Handler, directory=sys.argv[1])
+          http.server.ThreadingHTTPServer(('127.0.0.1', 8765), handler).serve_forever()
+          EOF
+          python3 -I "$RUNNER_TEMP/serve.py" "$GITHUB_WORKSPACE" > /dev/null 2>&1 &
+          server=$!
+          status=0
+          node build/playground-test.mjs "$version_path" "http://localhost:8765/$version_path" \
+              "$RUNNER_TEMP/playground-test" || status=$?
+          kill "$server"
+          rm build/node_modules
+          exit "$status"
+
+      # The screenshots show only the made up demo data of the snapshot.
+      - name: Keep the playground screenshots
+        if: always() && steps.build.outputs.published != 'already'
+        uses: actions/upload-artifact@v4
+        with:
+          name: playground-test
+          path: ${{ runner.temp }}/playground-test/*.png
+          if-no-files-found: ignore
+
+      - name: Stage and commit the snapshot
+        if: steps.build.outputs.published != 'already' && env.PUBLISH == 'true'
+        id: commit
+        run: |
+          record="$(php -r '
+              $index = json_decode((string)file_get_contents("index.json"), true);
+              echo end($index["snapshots"])["record"];
+          ')"
+          slug="$(php -r 'echo json_decode((string)file_get_contents($argv[1]), true)["slug"];' "$record")"
+          build/publish-snapshot.sh "$(dirname "$record")"
+          git -c user.name='github-actions[bot]' \
+              -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
+              commit --quiet -m "Add the $slug snapshot"
+          echo "record=$record" >> "$GITHUB_OUTPUT"
+
+      # The token goes to this step only. When main has moved since the checkout, the push fails and so does the job.
+      - name: Push to main
+        if: steps.build.outputs.published != 'already' && env.PUBLISH == 'true'
+        env:
+          TOKEN: ${{ github.token }}
+        run: |
+          header="$(printf 'x-access-token:%s' "$TOKEN" | base64 -w0)"
+          git -c http.extraheader="AUTHORIZATION: basic $header" push --quiet origin HEAD:main
+
+      # Check that GitHub serves each published file as it was built.
+      - name: Check the published files
+        if: steps.build.outputs.published != 'already' && env.PUBLISH == 'true'
+        run: |
+          commit="$(git rev-parse HEAD)"
+          for path in $(git show --name-only --format= HEAD); do
+              url="https://raw.githubusercontent.com/$GITHUB_REPOSITORY/$commit/$path"
+              local_sha="$(sha256sum < "$path" | cut -c1-64)"
+              for attempt in 1 2 3 4 5; do
+                  remote_sha="$(curl --silent --fail --location "$url" | sha256sum | cut -c1-64 || true)"
+                  if [[ "$remote_sha" == "$local_sha" ]]; then
+                      break
+                  fi
+                  sleep 10
+              done
+              if [[ "$remote_sha" != "$local_sha" ]]; then
+                  echo "$url does not match the file that was built" >&2
+                  exit 2
+              fi
+              echo "$path matches"
+          done
+
+      - name: Print a playground link
+        if: steps.build.outputs.published != 'already' && env.PUBLISH == 'true'
+        env:
+          RECORD: ${{ steps.commit.outputs.record }}
+        run: |
+          php -r '
+              $record = json_decode((string)file_get_contents($argv[1]), true);
+              $profile = $record["profile"];
+              $recipefile = "build/profiles/" . $profile["name"] . "/recipe.mrecipe.json";
+              $recipe = json_decode((string)file_get_contents($recipefile), true);
+              $base = "https://raw.githubusercontent.com/" . $argv[2] . "/" . $argv[3] . "/" . dirname($argv[1]);
+              $steps = [
+                  ["step" => "unzip", "critical" => true, "data" => ["url" => "$base/files.zip"],
+                      "destination" => "/persist/moodledata/filedir"],
+                  ["step" => "restoreDatabase", "critical" => true, "url" => "$base/db.sq3"],
+              ];
+              // Install the version plugin at the commit the snapshot was built from. The playground has no code of it.
+              $pattern = "~/moodle-" . preg_quote($profile["versionPlugin"], "~") . "(\.git)?$~";
+              foreach ($recipe["plugins"] as $plugin) {
+                  if (preg_match($pattern, $plugin["repo"])) {
+                      $archive = preg_replace("~\.git$~", "", $plugin["repo"]) . "/archive/" . $profile["commit"] . ".zip";
+                      $steps[] = ["step" => "installMoodlePlugin", "url" => $archive];
+                  }
+              }
+              [$major, $minor] = explode(".", $record["moodle"]["release"]);
+              $blueprint = ["preferredVersions" => ["php" => "8.3", "moodle" => "$major.$minor"], "steps" => $steps];
+              $json = json_encode($blueprint, JSON_UNESCAPED_SLASHES);
+              echo "https://ucl-isd.github.io/moodle-playground/?blueprint=" . rawurlencode($json) . "\n";
+          ' "$RECORD" "$GITHUB_REPOSITORY" "$(git rev-parse HEAD)" | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Say the snapshot was not published
+        if: steps.build.outputs.published != 'already' && env.PUBLISH != 'true'
+        run: |
+          echo "The snapshot was built and passed every check. Publish was off, so nothing was published." \
+              | tee -a "$GITHUB_STEP_SUMMARY"
