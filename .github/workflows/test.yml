@@ -9,6 +9,8 @@ name: Test the snapshot build
 
 on:
   push:
+    branches:
+      - main
     paths:
       - 'build/**'
       - '.github/workflows/test.yml'
