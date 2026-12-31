@@ -221,6 +221,34 @@ Everything else is kept, including messages, the site identifier and the admin a
 A secret that is not a password setting and is not in `scrub-rules.php` is published. Add new plugin secrets to the
 rules file.
 
+## The GitHub workflows
+`.github/workflows/build.yml` builds and publishes a snapshot on a GitHub runner, with the same `build-snapshot.sh`.
+
+- Start it by hand from main: Actions, Build and publish a snapshot, Run workflow. Choose the profile and the
+  playground tag.
+- Anyone with write access to the repo can run it. The `publish` environment keeps the deploy key secret and lets the
+  job run only from main.
+- An empty playground tag means the newest `ucl-v` release.
+- With Publish off, the job builds, checks and tests the snapshot but publishes nothing.
+- The job builds, checks and runs `publish-snapshot.sh`. It commits and pushes to main only when every check passes.
+  Nothing from a failed build leaves the runner.
+- Before it publishes, the job loads the new snapshot in the live playground with `playground-test.mjs`, served from the
+  runner. It follows the steps in `playground-test.json` of the profile: log in as a test user and open each page,
+  which must show its expected text. A failed step stops the run before anything is published. The screenshots are
+  kept with the run.
+- After the push, the job fetches each published file from GitHub and compares its sha256 with the file it built.
+- The run summary has a playground link that loads the new snapshot.
+- A version that is already published ends the run green. Nothing is built.
+- Only demo profiles are offered. A profile built from a real database must not run on the runner of a public repo,
+  because its logs are public. Build it locally.
+- The coursework demo tool repo is internal. A step before the build copies it with the read only deploy key in the
+  `DEMO_TOOL_DEPLOY_KEY` secret of the `publish` environment, then deletes the key. The build reads the copy.
+- The logs are public. Do not add `set -x` or `SCRUB_DEBUG` to the workflow.
+
+`.github/workflows/test.yml` runs `test_check.php`, `test_record.php` and `test_scrub.php` on every change to `build/`.
+The scrub test copies moodle, patches it with the playground scripts and takes `install.sq3` from the playground
+release.
+
 ## Tests
 
 ### test_scrub.php

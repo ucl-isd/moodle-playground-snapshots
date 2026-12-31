@@ -1,0 +1,11 @@
+{
+    "bootText": "Dashboard",
+    "username": "cwdemo_marker1",
+    "password": "password",
+    "loginText": "Welcome, Margaret",
+    "pages": [
+        { "path": "/course/view.php?name=cwdemo", "expect": "PDF submission + inline grading" },
+        { "path": "/mod/coursework/view.php?id=40", "expect": "PDF submission + inline grading" },
+        { "path": "/mod/coursework/actions/feedbacks/viewpdf.php?submissionid=319", "expect": "Save annotations" }
+    ]
+}

@@ -285,7 +285,10 @@ fi
 # Print the PHP and MySQL images the site was built from, with their digests.
 php_image="$(grep -m1 '^FROM ' "$work_dir/site/.mchef/docker/Dockerfile" | awk '{print $2}')"
 db_image="$(docker inspect --format '{{.Config.Image}}' "$instance-db")"
-docker image inspect --format '{{index .RepoTags 0}} {{index .RepoDigests 0}}' "$php_image" "$db_image"
+docker image inspect --format '{{index .RepoTags 0}} {{index .RepoDigests 0}}' "$db_image"
+if ! docker image inspect --format '{{index .RepoTags 0}} {{index .RepoDigests 0}}' "$php_image" 2> /dev/null; then
+    warn "$php_image is not stored by name. The image build above shows its digest"
+fi
 
 # MOODLE_COMMIT in ucl-release.yml is the moodle commit the playground release was built with.
 # Stop if the site runs a different moodle commit.
